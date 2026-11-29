@@ -1,9 +1,16 @@
-.venv/
+# Credentials & local configs (NEVER commit)
 config.json
-__pycache__/
-*.pyc
+config_source_mati.json
+*.pem
+*.env
+.env*
+
+# Runtime logs, evidence screenshots/outputs & raw datasets
 logs/
 evidence/
-pentaho/ingestion.kjb
-*.bak
-backups/
+Raw Data/
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]

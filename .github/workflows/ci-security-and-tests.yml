@@ -1,0 +1,92 @@
+name: CI — Secret Scan & Pipeline Checks
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-and-hygiene-scan:
+    name: Secret Scan & Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan secrets with Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check forbidden files & custom credential patterns
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+
+          # 1. Block sensitive/runtime files from ever being tracked
+          forbidden_exact = {"config.json", "config_source_mati.json", ".env"}
+          forbidden_ext = (".pem", ".key", ".p12")
+          bad_files = []
+          for f in files:
+              base = os.path.basename(f)
+              if base in forbidden_exact or base.startswith(".env.") or f.endswith(forbidden_ext):
+                  bad_files.append(f)
+              if f.startswith(("Raw Data/", "logs/", "evidence/", ".venv/")) and not base.endswith(".gitkeep"):
+                  bad_files.append(f)
+
+          # 2. Custom regex scan for Neon / Postgres credentials
+          patterns = [
+              (r"npg_[A-Za-z0-9]{8,}", "Neon DB password token"),
+              (r"postgresql://[^:\s]+:[^@\s]+@[^\s]+", "PostgreSQL URI with embedded password"),
+              (r"ViewerTJ\d+!?", "Hardcoded bi_viewer password"),
+              (r"BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY", "Private key material"),
+          ]
+          secret_hits = []
+          for f in files:
+              if f.startswith(".github/workflows/"):
+                  continue
+              try:
+                  txt = open(f, encoding="utf-8", errors="replace").read()
+              except OSError:
+                  continue
+              for pat, label in patterns:
+                  if re.search(pat, txt):
+                      secret_hits.append((f, label))
+
+          if bad_files:
+              print("ERROR: Forbidden files tracked in Git:", bad_files)
+          if secret_hits:
+              print("ERROR: Potential credentials detected:", secret_hits)
+          if bad_files or secret_hits:
+              sys.exit(1)
+          print(f"OK: {len(files)} tracked files passed hygiene & custom secret checks.")
+          PY
+
+  python-syntax-and-tests:
+    name: Python Compile & Input Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax check all Python files
+        run: python -m py_compile runner.py scripts/*.py tests/*.py
+
+      - name: Run unit tests (test_inputs.py)
+        run: python -m unittest -v tests/test_inputs.py
