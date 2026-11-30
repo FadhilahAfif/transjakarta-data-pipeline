@@ -38,7 +38,7 @@ class DatabaseTests(unittest.TestCase):
                     batch_id VARCHAR(50),
                     source_system VARCHAR(50) DEFAULT 'TRANSJAKARTA_OLTP')"""
             )
-        sql = (ROOT / "sql/01_ingestion_control.sql").read_text(encoding="utf-8-sig")
+        sql = (ROOT / "sql/setup/01_ingestion_control.sql").read_text(encoding="utf-8-sig")
         sql = "\n".join(line for line in sql.splitlines() if not line.startswith("\\"))
         cls.conn.execute(sql)
 

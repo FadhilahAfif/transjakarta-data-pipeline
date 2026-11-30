@@ -21,53 +21,7 @@ PIPELINE_LOCK_ID = 205251026  # Exclusive E2E lock (terpisah dari lock ingest.py
 # Kompatibel penuh dengan scripts/ingest.py & pentaho/ingestion.kjb (Anggota D)
 # =============================================================================
 
-CLEANSING_SQL = """
-BEGIN;
-TRUNCATE TABLE transjakarta_staging.clean_transaksi;
-TRUNCATE TABLE transjakarta_staging.quarantine_transaksi;
-
-WITH classified_data AS (
-    SELECT *,
-        NULLIF(array_to_string(ARRAY[
-            CASE WHEN NULLIF(TRIM(transid), '') IS NULL THEN 'transID kosong' END,
-            CASE WHEN NULLIF(TRIM(corridorid), '') IS NULL THEN 'corridorID kosong' END,
-            CASE WHEN NULLIF(TRIM(tapinstops), '') IS NULL THEN 'tapInStops kosong' END,
-            CASE WHEN NULLIF(TRIM(tapoutstops), '') IS NULL THEN 'tapOutStops kosong' END,
-            CASE WHEN tapintime IS NULL THEN 'tapInTime kosong' END,
-            CASE WHEN tapouttime IS NULL THEN 'tapOutTime kosong' END,
-            CASE WHEN payamount IS NULL THEN 'payAmount kosong' END,
-            CASE WHEN tapintime IS NOT NULL AND tapouttime IS NOT NULL AND tapouttime <= tapintime THEN 'tapOut tidak setelah tapIn' END,
-            CASE WHEN payamount IS NOT NULL AND payamount NOT IN (0, 3500, 20000) THEN 'payAmount nominal tidak sah' END,
-            CASE WHEN COUNT(*) OVER (PARTITION BY transid) > 1 THEN 'transID duplikat' END
-        ], '; '), '') AS error_reason
-    FROM transjakarta_landing.stg_transaksi_landing
-),
-insert_clean AS (
-    INSERT INTO transjakarta_staging.clean_transaksi (
-        transid, paycardid, paycardbank, paycardsex, paycardbirthdate,
-        corridorid, corridorname, tapinstops, tapinstopsname, tapinstopslat, tapinstopslon,
-        tapintime, tapoutstops, tapoutstopsname, tapoutstopslat, tapoutstopslon, tapouttime, payamount
-    )
-    SELECT
-        transid, paycardid, paycardbank, paycardsex, paycardbirthdate,
-        corridorid, corridorname, tapinstops, tapinstopsname, tapinstopslat, tapinstopslon,
-        tapintime, tapoutstops, tapoutstopsname, tapoutstopslat, tapoutstopslon, tapouttime, payamount
-    FROM classified_data WHERE error_reason IS NULL
-)
-INSERT INTO transjakarta_staging.quarantine_transaksi (
-    transid, paycardid, paycardbank, paycardname, paycardsex, paycardbirthdate,
-    corridorid, corridorname, direction, tapinstops, tapinstopsname, tapinstopslat,
-    tapinstopslon, stopstartseq, tapintime, tapoutstops, tapoutstopsname,
-    tapoutstopslat, tapoutstopslon, stopendseq, tapouttime, payamount, error_reason
-)
-SELECT
-    transid, paycardid, paycardbank, paycardname, paycardsex, paycardbirthdate,
-    corridorid, corridorname, direction, tapinstops, tapinstopsname, tapinstopslat,
-    tapinstopslon, stopstartseq, tapintime, tapoutstops, tapoutstopsname,
-    tapoutstopslat, tapoutstopslon, stopendseq, tapouttime, payamount, error_reason
-FROM classified_data WHERE error_reason IS NOT NULL;
-COMMIT;
-"""
+CLEANSING_SQL = (Path(__file__).resolve().parent / "sql/operations/cleanse_transactions.sql").read_text(encoding="utf-8")
 
 ALERT_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS transjakarta_landing.pipeline_alerts (
@@ -132,17 +86,26 @@ def is_transient_exception(exc: Exception) -> bool:
 
 
 def load_config(config_path: Path) -> dict:
-    if not config_path.exists():
-        raise NonTransientPipelineError(f"File konfigurasi tidak ditemukan: {config_path}")
+    from scripts.ingest import load_config as load_ingestion_config
     try:
-        cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    except json.JSONDecodeError as exc:
-        raise NonTransientPipelineError(f"Format JSON konfigurasi tidak valid: {exc}") from exc
-    required = {"host", "port", "dbname", "user", "expected_rows"}
-    missing = required - set(cfg)
-    if missing:
-        raise NonTransientPipelineError(f"Key konfigurasi wajib tidak lengkap: {sorted(missing)}")
-    return cfg
+        return load_ingestion_config(config_path)
+    except (ValueError, OSError) as exc:
+        raise NonTransientPipelineError("Konfigurasi tidak valid; periksa enam key pada config.example.json.") from exc
+
+
+REQUIRED_DQ_CHECKS = frozenset({
+    "DQ_NULL_CHECK", "DQ_DUPLICATE_CHECK", "DQ_RANGE_VALIDITY_CHECK",
+    "DQ_REFERENTIAL_INTEGRITY_CHECK", "DQ_METRIC_RECONCILIATION",
+})
+
+
+def validate_quality_gate(results):
+    names = [name for name, _ in results]
+    allowed = {"PASSED", "RECONCILED & PASSED"}
+    if (len(names) != 5 or set(names) != REQUIRED_DQ_CHECKS
+            or any(status not in allowed for _, status in results)):
+        raise NonTransientPipelineError(f"Quality Gate GAGAL: {results}")
+    return 5
 
 
 def find_kitchen_bat(pdi_home_arg: str = "") -> Path | None:
@@ -390,7 +353,7 @@ def run_pipeline(
     project_root = Path(__file__).resolve().parent
     alert_log = alert_log_path or (project_root / "logs" / "alerts.jsonl")
     now = datetime.now()
-    uid = secrets.token_hex(2)
+    uid = secrets.token_hex(6)
     run_id = f"RUN_{now.strftime('%Y%m%d_%H%M%S')}_{uid}"
     batch_id = f"M5_{now.strftime('%Y%m%d_%H%M%S')}_{uid}"
 
@@ -406,7 +369,8 @@ def run_pipeline(
         cfg = load_config(config_path)
 
         # Set PGSSLMODE=require agar scripts/ingest.py otomatis memakai SSL Neon
-        os.environ["PGSSLMODE"] = "require"
+        sslmode = "disable" if cfg["host"] in {"localhost", "127.0.0.1", "::1"} else "require"
+        os.environ["PGSSLMODE"] = sslmode
 
         conn_params = {
             "host": cfg["host"],
@@ -414,7 +378,7 @@ def run_pipeline(
             "dbname": cfg["dbname"],
             "user": cfg["user"],
             "password": cfg.get("password", ""),
-            "sslmode": "require",
+            "sslmode": sslmode,
             "connect_timeout": connect_timeout,
         }
 
@@ -452,6 +416,11 @@ def run_pipeline(
             use_kitchen = (ingestion_engine == "kitchen") or (
                 ingestion_engine == "auto" and kitchen_bat is not None and kjb_file.is_file()
             )
+
+            if use_kitchen and (not kitchen_bat or not kjb_file.is_file()):
+                raise NonTransientPipelineError("Kitchen.bat atau ingestion.kjb tidak ditemukan.")
+            if not use_kitchen and not ingest_script.is_file():
+                raise NonTransientPipelineError("Skrip ingestion tidak ditemukan.")
 
             # 1. Ambil Pipeline-Level Exclusive Lock (205251026) pada koneksi khusus agar
             #    tidak ada runner lain yang men-TRUNCATE landing saat pipeline masih berjalan (cegah TOCTOU)
@@ -494,7 +463,7 @@ def run_pipeline(
                     "/level:Basic",
                 ]
                 engine_label = f"Pentaho Kitchen ({kitchen_bat.name})"
-                res = subprocess.run(cmd, cwd=str(kitchen_bat.parent), capture_output=True, text=True)
+                res = subprocess.run(cmd, cwd=str(kitchen_bat.parent), capture_output=True, text=True, timeout=1800)
             else:
                 if not ingest_script.is_file():
                     raise NonTransientPipelineError(f"Skrip ingestion tidak ditemukan: {ingest_script}")
@@ -505,7 +474,7 @@ def run_pipeline(
                     "--batch-id", attempt_batch_id,
                 ]
                 engine_label = "Python ingest.py (Direct)"
-                res = subprocess.run(cmd, cwd=str(project_root), capture_output=True, text=True)
+                res = subprocess.run(cmd, cwd=str(project_root), capture_output=True, text=True, timeout=1800)
 
             if res.returncode != 0:
                 combined = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
@@ -548,11 +517,11 @@ def run_pipeline(
                 clean_count = cur.fetchone()[0]
                 cur.execute("SELECT COUNT(*) FROM transjakarta_staging.quarantine_transaksi;")
                 quarantine_count = cur.fetchone()[0]
-            conn.commit()
             if clean_count != 160840 or quarantine_count != 28660:
                 raise NonTransientPipelineError(
                     f"Hasil cleansing tidak sesuai: clean={clean_count}, quarantine={quarantine_count}"
                 )
+            conn.commit()
             return clean_count, quarantine_count
 
         t_start, (clean_count, quarantine_count) = execute_with_retry(
@@ -571,9 +540,9 @@ def run_pipeline(
                 cur.execute("CALL transjakarta_dwh.sp_transform_to_dwh();")
                 cur.execute("SELECT COUNT(*) FROM transjakarta_dwh.fact_transaksi;")
                 dwh_count = cur.fetchone()[0]
-            conn.commit()
             if dwh_count != 160840:
                 raise NonTransientPipelineError(f"Jumlah fakta DWH ({dwh_count}) != 160840")
+            conn.commit()
             return dwh_count
 
         t_start, dwh_count = execute_with_retry(
@@ -594,10 +563,7 @@ def run_pipeline(
                 cur.execute("SELECT test_name, audit_status FROM public.dm_data_quality;")
                 dq_results = cur.fetchall()
             conn.commit()
-            failed_dq = [r for r in dq_results if "PASSED" not in r[1]]
-            if len(dq_results) < 5 or failed_dq:
-                raise NonTransientPipelineError(f"Quality Gate GAGAL pada: {failed_dq}")
-            return len(dq_results)
+            return validate_quality_gate(dq_results)
 
         t_start, dq_count = execute_with_retry(
             current_task, task_quality_gate, state, conn_params,
@@ -606,7 +572,7 @@ def run_pipeline(
         log_step(state["conn"], run_id, current_task, t_start, "SUCCESS", dq_count, "5/5 DQ Checks PASSED")
 
         # ---------------------------------------------------------------------
-        # TASK 6: VERIFIKASI AKHIR DASHBOARD (BI_VIEWER VIEW CHECK)
+        # TASK 6: VERIFIKASI METRIK VIEW DASHBOARD (koneksi runner)
         # ---------------------------------------------------------------------
         current_task = "6_DASHBOARD_VERIFY"
 
@@ -620,7 +586,7 @@ def run_pipeline(
                 rev_idx = cols.index(rev_col)
                 dash_trx = sum(r[trx_idx] or 0 for r in rows)
                 dash_rev = sum(r[rev_idx] or 0 for r in rows)
-            if int(dash_trx) != 160840:
+            if int(dash_trx) != 160840 or dash_rev != 429444500:
                 raise NonTransientPipelineError(f"Verifikasi dashboard gagal: total_transaksi={dash_trx}")
             return int(dash_trx), dash_rev
 
@@ -672,7 +638,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--config", default=str(default_cfg), help="Path ke file config.json")
     parser.add_argument("--mode", default="manual", choices=["manual", "scheduled"], help="Mode eksekusi runner")
-    parser.add_argument("--engine", default="direct", choices=["direct", "auto", "kitchen"], help="Engine ingestion: auto, kitchen, atau direct")
+    parser.add_argument("--engine", default="auto", choices=["auto", "kitchen", "direct"], help="Engine ingestion: auto, kitchen, atau direct")
     parser.add_argument("--pdi-home", default="", help="Folder instalasi Pentaho data-integration (opsional)")
     parser.add_argument("--max-retries", type=int, default=3, help="Jumlah maksimal retry untuk transient error (default: 3)")
     parser.add_argument("--retry-base-delay", type=float, default=2.0, help="Delay awal exponential backoff dalam detik (default: 2.0)")

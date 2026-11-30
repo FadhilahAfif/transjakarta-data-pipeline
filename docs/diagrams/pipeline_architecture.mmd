@@ -1,0 +1,10 @@
+flowchart TD
+    S[Windows Task Scheduler] --> R[Python runner]
+    M[Eksekusi manual] --> R
+    R --> I[Ingestion Python atau Pentaho]
+    I --> N[Layer data di Neon]
+    R --> N
+    R --> L[Log dan alert lokal]
+    N --> A[Audit dan alert database]
+    N --> V[View data mart]
+    V --> B[Looker Studio]

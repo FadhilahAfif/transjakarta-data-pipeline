@@ -1,0 +1,8 @@
+{
+  "host": "ep-calm-boat-azm9t4qn-pooler.c-3.ap-southeast-1.aws.neon.tech",
+  "port": 5432,
+  "dbname": "transjakarta_oltp",
+  "user": "neondb_owner",
+  "password": "ISI_PASSWORD_TESTING",
+  "expected_rows": 189500
+}

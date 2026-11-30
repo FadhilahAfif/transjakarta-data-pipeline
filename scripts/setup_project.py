@@ -26,7 +26,7 @@ def configure_job(root=ROOT):
 def initialize_source(conn, csv_path, expected_rows):
     # Setup pertama tidak menimpa atau mengosongkan tabel lama.
     name = conn.execute('SELECT current_database()').fetchone()[0]
-    if name != 'transjakarta_oltp' and not name.startswith('transjakarta_m2_test'):
+    if name != 'transjakarta_oltp' and not name.startswith(('transjakarta_m2_test', 'transjakarta_m5_test_')):
         raise ValueError('Gunakan database transjakarta_oltp atau database khusus uji.')
     with open(csv_path, encoding='utf-8-sig', newline='') as source:
         header = next(csv.reader(source))
@@ -64,7 +64,7 @@ def main():
             with psycopg.connect(**config, autocommit=True, connect_timeout=10) as conn:
                 if args.initialize_source:
                     initialize_source(conn, args.initialize_source, expected)
-                sql = (ROOT / 'sql/01_ingestion_control.sql').read_text(encoding='utf-8-sig')
+                sql = (ROOT / 'sql/setup/01_ingestion_control.sql').read_text(encoding='utf-8-sig')
                 conn.execute('\n'.join(line for line in sql.splitlines() if not line.startswith('\\')))
         configure_job()
         print('Persiapan selesai. Buka pentaho/ingestion.kjb di Spoon.')

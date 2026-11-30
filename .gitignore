@@ -1,16 +1,26 @@
-# Credentials & local configs (NEVER commit)
+# Credentials and local configs
 config.json
-config_source_mati.json
+config.*.json
+!config.example.json
+!config.testing.example.json
 *.pem
+*.key
+*.p12
 *.env
 .env*
-
-# Runtime logs, evidence screenshots/outputs & raw datasets
+# Runtime files
 logs/
 evidence/
 Raw Data/
-
-# Python virtual environment & caches
 .venv/
 __pycache__/
 *.py[cod]
+pentaho/ingestion.kjb
+*.bak
+backups/
+archive/
+tmp_m5_review/
+*.zip
+workspaces/
+deliverables/
+docs/plans/
