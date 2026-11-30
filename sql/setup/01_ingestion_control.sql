@@ -2,7 +2,8 @@
 BEGIN;
 DO $$ BEGIN
  IF current_database() <> 'transjakarta_oltp'
-    AND current_database() NOT LIKE 'transjakarta_m2_test%' THEN
+    AND current_database() NOT LIKE 'transjakarta_m2_test%'
+    AND current_database() NOT LIKE 'transjakarta_m5_test_%' THEN
    RAISE EXCEPTION 'Gunakan database transjakarta_oltp atau database khusus uji.';
  END IF;
  IF to_regclass('transjakarta_landing.stg_transaksi_landing') IS NULL THEN
